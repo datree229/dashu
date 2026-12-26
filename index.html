@@ -51,13 +51,7 @@
 
             Storage.prototype.setItem = function (key, value) {
                 if (this === window.localStorage) {
-                    const scopedKey = resolveScopedKey(key);
-                    rawSetItem.call(this, scopedKey, value);
-                    // 只有登入中且非共用鍵才背景同步至該帳號的 Google Sheet
-                    if (!SHARED_ACCOUNT_KEYS.has(key) && window.CloudSync && window.CloudSync.getToken()) {
-                        window.CloudSync.pushKey(key, value);
-                    }
-                    return;
+                    return rawSetItem.call(this, resolveScopedKey(key), value);
                 }
                 return rawSetItem.call(this, key, value);
             };
@@ -84,72 +78,6 @@
                 }
             };
         })();
-    </script>
-    <!-- Google Apps Script 雲端同步控制器 -->
-    <script>
-        window.CloudSync = {
-            GAS_URL: 'https://script.google.com/macros/s/AKfycbxovloj7b90Ziy3rwKcoNWEqZcZR518cJhdTKEbmgN_xqAfcNTO3hinPt9UmtLtDHAq3Q/exec',
-            _pendingTimers: {},
-            _isPulling: false,
-
-            getToken() {
-                try {
-                    return window.sessionStorage.getItem('datree_gas_token') || '';
-                } catch (_) {
-                    return '';
-                }
-            },
-
-            async call(payload) {
-                const res = await fetch(this.GAS_URL, {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-                    body: JSON.stringify(payload)
-                });
-                const text = await res.text();
-                try {
-                    return JSON.parse(text);
-                } catch (e) {
-                    throw new Error('GAS 回應格式錯誤：' + text.slice(0, 120));
-                }
-            },
-
-            async pullAllToLocal() {
-                const token = this.getToken();
-                if (!token) return;
-                this._isPulling = true;
-                try {
-                    const res = await this.call({ action: 'getAll', token });
-                    if (res && res.ok && res.data && typeof res.data === 'object') {
-                        const prefix = (window.UnifiedAuth && window.UnifiedAuth.currentUser && window.UnifiedAuth.currentUser.username)
-                            ? String(window.UnifiedAuth.currentUser.username).trim().toLowerCase()
-                            : 'guest';
-                        Object.keys(res.data).forEach(key => {
-                            const val = res.data[key];
-                            const strVal = typeof val === 'string' ? val : JSON.stringify(val);
-                            Storage.prototype.setItem.call(window.localStorage, `acct::${prefix}::${key}`, strVal);
-                        });
-                    }
-                } finally {
-                    this._isPulling = false;
-                }
-            },
-
-            pushKey(key, value) {
-                if (this._isPulling) return;
-                const token = this.getToken();
-                if (!token) return;
-                if (this._pendingTimers[key]) {
-                    clearTimeout(this._pendingTimers[key]);
-                }
-                this._pendingTimers[key] = setTimeout(() => {
-                    delete this._pendingTimers[key];
-                    this.call({ action: 'setKey', token, key, value }).catch(err => {
-                        console.warn('CloudSync pushKey failed:', key, err);
-                    });
-                }, 600);
-            }
-        };
     </script>
     <!-- Tailwind CSS -->
     <script src="https://cdn.tailwindcss.com"></script>
@@ -3693,8 +3621,6 @@
                     sessionStorage.removeItem('datree_unified_session_v1');
                     sessionStorage.removeItem('datree_current_session_v3');
                     sessionStorage.removeItem('datree_active_session_v3');
-                    sessionStorage.removeItem('datree_gas_token');
-
                 } catch (_) {}
 
                 document.getElementById('unified-login-form').reset();
@@ -3719,35 +3645,25 @@
                 }
             });
 
-            document.getElementById('unified-login-form').addEventListener('submit', async (e) => {
+            document.getElementById('unified-login-form').addEventListener('submit', (e) => {
                 e.preventDefault();
                 const u = document.getElementById('unified-login-username').value;
                 const p = document.getElementById('unified-login-password').value;
                 const errBox = document.getElementById('unified-login-error');
                 const errText = document.getElementById('unified-login-error-text');
 
-                try {
-                    const res = await window.CloudSync.call({ action: 'login', username: u, password: p });
-                    if (!res.ok) {
-                        errText.textContent = res.error || '帳號或密碼錯誤';
-                        errBox.classList.remove('hidden');
-                        return;
-                    }
+                if (!UnifiedAuth.normalize(u) || !UnifiedAuth.normalize(p)) {
+                    errText.textContent = '請輸入登入帳號與登入密碼。';
+                    errBox.classList.remove('hidden');
+                    return;
+                }
 
-                    sessionStorage.setItem('datree_gas_token', res.token);
-                    UnifiedAuth.currentUser = {
-                        username: res.user.username,
-                        name: res.user.name,
-                        role: res.user.role,
-                        isAdmin: res.user.role === 'admin'
-                    };
-
-                    // 先把該帳號的雲端資料拉回本機，再進入系統渲染畫面
-                    await window.CloudSync.pullAllToLocal();
-                    UnifiedAuth.enterSystem(UnifiedAuth.currentUser);
-                    UnifiedAuth.showToast(`歡迎登入，${res.user.name}`);
-                } catch (err) {
-                    errText.textContent = '連線失敗，請檢查網路或 API 網址';
+                const user = UnifiedAuth.authenticate(u, p);
+                if (user) {
+                    UnifiedAuth.enterSystem(user);
+                    UnifiedAuth.showToast(`歡迎登入，${user.name}`);
+                } else {
+                    errText.textContent = '帳號或密碼錯誤，請重新確認。';
                     errBox.classList.remove('hidden');
                 }
             });
